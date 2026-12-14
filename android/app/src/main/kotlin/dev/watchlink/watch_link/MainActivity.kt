@@ -37,6 +37,8 @@ class MainActivity : FlutterActivity() {
                 "battery" -> { svc?.getBattery(); res.success(null) }
                 "basicInfo" -> { svc?.getBasicInfo(); res.success(null) }
                 "syncTime" -> { svc?.syncTime(); res.success(null) }
+                "healthDays" -> res.success(HealthStore.days(this))
+                "healthDay" -> res.success(HealthStore.day(this, call.argument<String>("day")!!))
                 "syncHealth" -> { svc?.startHealthSync(); res.success(null) }
                 "testNotify" -> { svc?.notifyMessage(24, "Watch Link", "Notifica di prova ✔"); res.success(null) }
                 "isIgnoringBattery" -> res.success(getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName))

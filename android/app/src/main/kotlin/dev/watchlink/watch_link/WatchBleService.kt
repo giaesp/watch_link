@@ -347,11 +347,14 @@ class WatchBleService : Service(), Protocol.Sink {
         syncTime()
         getBasicInfo()
         getBattery()
+        getFuncTable()   // the native lib needs it to know the watch supports V3 sync; sync starts on reply
         h.postDelayed(watchdog, WATCHDOG_MS)
     }
 
     // Detects "connected but dead" links, the main cause of silent drops.
     private val WATCHDOG_MS = 5 * 60_000L
+    private val HEALTH_SYNC_MS = 60 * 60_000L   // re-sync health data every hour
+    private var lastHealthSync = 0L
     private val watchdog = object : Runnable {
         override fun run() {
             if (state != State.READY) return
@@ -361,6 +364,7 @@ class WatchBleService : Service(), Protocol.Sink {
                 scheduleReconnect(); return
             }
             getBattery()
+            if (SystemClock.elapsedRealtime() - lastHealthSync > HEALTH_SYNC_MS) startHealthSync()
             h.postDelayed(this, WATCHDOG_MS)
         }
     }
@@ -406,6 +410,11 @@ class WatchBleService : Service(), Protocol.Sink {
 
     override fun onJson(json: ByteArray, type: Int, err: Int) {
         val s = String(json, Charsets.UTF_8).trimEnd('\u0000')
+        if (type in 7001..7020) {
+            val day = HealthStore.save(this, type, s)
+            log("salute $type -> ${day ?: "vuoto"}")
+            return
+        }
         log("json type=$type err=$err $s")
         try {
             val o = JSONObject(s)
@@ -421,6 +430,13 @@ class WatchBleService : Service(), Protocol.Sink {
         // The native lib asks the app to (re)send the bind auth code after every connect;
         // without it the watch drops the link after 30 s (as Realme Link's SoBaseRequest 202).
         if (evt == 9728 && type == 202) h.post { sendBindAuth() }
+        if (evt == 8960 && type == GET_FUNC_TABLE) h.postDelayed({ startHealthSync() }, 500)
+        if (evt == 8960 && type == 18) {
+            log("sync salute finita: " + if (a == 0) "OK" else "errore $a")
+            lastHealthSync = SystemClock.elapsedRealtime()
+            Bridge.emit(mapOf("event" to "healthSynced", "ok" to (a == 0)))
+        }
+        if (evt == 8960 && type == 19) Bridge.emit(mapOf("event" to "healthProgress", "pct" to b))
         Bridge.emit(mapOf("event" to "sys", "evt" to evt, "type" to type, "a" to a, "b" to b))
     }
 
@@ -432,6 +448,7 @@ class WatchBleService : Service(), Protocol.Sink {
     private fun run(f: () -> Unit) = h.post { if (ready()) f() }
 
     fun getBasicInfo() = run { Protocol.getInstance().SysEvtSet(EVT_GET, GET_BASIC_INFO, 0, 0) }
+    fun getFuncTable() = run { Protocol.getInstance().SysEvtSet(EVT_GET, GET_FUNC_TABLE, 0, 0) }
     fun getBattery() = run { Protocol.getInstance().WriteJsonData("{}".toByteArray(), GET_BATTERY) }
 
     fun syncTime() = run {
@@ -458,7 +475,11 @@ class WatchBleService : Service(), Protocol.Sink {
 
     fun stopCall() = run { ProtocolSetCmd.getInstance().ProtocolStopCallEvt() }
 
-    fun startHealthSync() = run { Protocol.getInstance().StartSyncHealthData() }
+    /** V3 health sync, as Realme Link (SysEvtSet 9216/5002). The legacy StartSyncHealthData fails (err 13). */
+    fun startHealthSync() = run {
+        log("sync salute V3…")
+        Protocol.getInstance().SysEvtSet(9216, 5002, 0, 0)
+    }
 
     /**
      * Encrypted bind auth (command 04 05), as Realme Link sends right after connecting.

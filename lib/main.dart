@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'health.dart';
+
 void main() => runApp(const WatchLinkApp());
 
 class WatchLinkApp extends StatelessWidget {
@@ -119,7 +121,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final name = _bonded.firstWhere((d) => tail(d['mac'] as String?) == tail(_mac),
         orElse: () => {'name': _mac == null ? 'Nessun orologio' : 'Orologio'})['name'];
     return Scaffold(
-      appBar: AppBar(title: const Text('Watch Link')),
+      appBar: AppBar(title: const Text('Watch Link'), actions: [
+        IconButton(
+          tooltip: 'Salute',
+          icon: const Icon(Icons.favorite),
+          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => HealthPage(ready: ready))),
+        ),
+      ]),
       body: ListView(padding: const EdgeInsets.all(16), children: [
         Card(
           child: ListTile(
