@@ -49,3 +49,6 @@ app.*.map.json
 
 # Proprietary IDO native lib extracted from the user's own Realme Link install - do not publish
 android/app/src/main/jniLibs/
+
+# Gradle build output
+/android/build/
