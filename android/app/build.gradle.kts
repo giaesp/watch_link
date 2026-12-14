@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -28,7 +30,15 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Watch bind auth code (12 comma-separated bytes), kept out of git in android/local.properties:
+        //   watch.authCode=<b1>,<b2>,...,<b12>
+        val lp = Properties().apply {
+            rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+        }
+        buildConfigField("String", "WATCH_AUTH_CODE", "\"${lp.getProperty("watch.authCode", "")}\"")
     }
+
+    buildFeatures { buildConfig = true }
 
     buildTypes {
         release {

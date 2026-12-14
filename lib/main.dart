@@ -113,7 +113,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final ready = _state == 'READY';
-    final name = _bonded.firstWhere((d) => d['mac'] == _mac, orElse: () => {'name': 'Nessun orologio'})['name'];
+    // The saved MAC may be the BLE address (EF:..) while the bonded one is classic (50:..):
+    // they differ only in the first byte, so match on the last 5.
+    String tail(String? m) => (m ?? '').length > 3 ? m!.substring(3).toUpperCase() : '';
+    final name = _bonded.firstWhere((d) => tail(d['mac'] as String?) == tail(_mac),
+        orElse: () => {'name': _mac == null ? 'Nessun orologio' : 'Orologio'})['name'];
     return Scaffold(
       appBar: AppBar(title: const Text('Watch Link')),
       body: ListView(padding: const EdgeInsets.all(16), children: [
@@ -133,7 +137,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
         if (_bonded.length > 1)
           DropdownButton<String>(
-            value: _mac,
+            value: _bonded.map((d) => d['mac'] as String).firstWhere((m) => tail(m) == tail(_mac), orElse: () => _bonded.first['mac'] as String),
             isExpanded: true,
             items: [
               for (final d in _bonded)

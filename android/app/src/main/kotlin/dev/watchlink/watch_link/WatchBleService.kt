@@ -139,18 +139,75 @@ class WatchBleService : Service(), Protocol.Sink {
     private fun connect(direct: Boolean) {
         val a = adapter ?: return setState(State.IDLE, "Bluetooth non disponibile")
         if (!a.isEnabled) return setState(State.WAITING, "Bluetooth spento")
-        val dev = a.getRemoteDevice(mac ?: return)
+        val m = mac ?: return
+        // The watch's BLE address (e.g. EF:..) is random static: the two top bits of the first
+        // byte are 11. getRemoteDevice() would assume a public address (the phone knows the watch
+        // as a classic/DUAL bonded device), and the LE connect would never complete.
+        val randomStatic = (m.substring(0, 2).toInt(16) and 0xC0) == 0xC0
+        val dev = if (Build.VERSION.SDK_INT >= 33 && randomStatic)
+            a.getRemoteLeDevice(m, BluetoothDevice.ADDRESS_TYPE_RANDOM)
+        else a.getRemoteDevice(m)
         closeGatt()
-        setState(State.CONNECTING, if (direct) "Connessione… (tentativo ${attempt + 1})" else "In attesa dell'orologio…")
-        gatt = dev.connectGatt(this, !direct, gattCb, BluetoothDevice.TRANSPORT_LE)
-        if (direct) {
-            h.removeCallbacks(connectTimeout)
-            h.postDelayed(connectTimeout, 20_000)
+        setState(State.CONNECTING, if (direct) "Ricerca orologio… (tentativo ${attempt + 1})" else "In attesa dell'orologio…")
+        if (!direct) {
+            gatt = dev.connectGatt(this, true, gattCb, BluetoothDevice.TRANSPORT_LE)
+            return
         }
+        // Scan first (like Realme Link): the ScanResult's device has the right LE address type.
+        val scanner = a.bluetoothLeScanner ?: return scheduleReconnect()
+        // The bonded (classic) address and the BLE address differ in the first byte
+        // (e.g. 50:71:.. vs EF:71:..): match the watch on the last 5 bytes.
+        val tail = m.substring(3).uppercase()
+        val settings = android.bluetooth.le.ScanSettings.Builder()
+            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        scanCb = object : android.bluetooth.le.ScanCallback() {
+            override fun onScanResult(type: Int, r: android.bluetooth.le.ScanResult) {
+                h.post {
+                    if (scanCb !== this || state != State.CONNECTING || gatt != null) return@post
+                    if (!r.device.address.uppercase().endsWith(tail)) return@post
+                    stopScan()
+                    if (r.device.address != mac) {
+                        log("indirizzo BLE ${r.device.address} (era $mac)")
+                        mac = r.device.address; Prefs.setMac(this@WatchBleService, mac)
+                    }
+                    log("orologio trovato (rssi ${r.rssi}), connessione…")
+                    gatt = r.device.connectGatt(this@WatchBleService, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+                }
+            }
+            override fun onScanFailed(code: Int) { h.post { log("scan failed $code") } }
+        }
+        scanner.startScan(null, settings, scanCb)
+        // Not advertising (e.g. it still holds an LE link)? After 8s try a direct connect.
+        h.postDelayed(directFallback, 8_000)
+        h.removeCallbacks(connectTimeout)
+        h.postDelayed(connectTimeout, 20_000)
+    }
+
+    private var scanCb: android.bluetooth.le.ScanCallback? = null
+
+    private val directFallback = Runnable {
+        val m = mac ?: return@Runnable
+        if (state != State.CONNECTING || gatt != null) return@Runnable
+        stopScan()
+        val a = adapter ?: return@Runnable
+        val randomStatic = (m.substring(0, 2).toInt(16) and 0xC0) == 0xC0
+        val dev = if (Build.VERSION.SDK_INT >= 33 && randomStatic)
+            a.getRemoteLeDevice(m, BluetoothDevice.ADDRESS_TYPE_RANDOM) else a.getRemoteDevice(m)
+        log("non visibile in scansione, connessione diretta a $m")
+        gatt = dev.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private fun stopScan() {
+        val cb = scanCb ?: return
+        scanCb = null
+        try { adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Throwable) {}
     }
 
     private val connectTimeout = Runnable {
-        if (state == State.CONNECTING) { log("connect timeout"); scheduleReconnect() }
+        if (state == State.CONNECTING) {
+            log(if (gatt == null) "orologio non trovato nella scansione (non sta trasmettendo?)" else "connect timeout")
+            scheduleReconnect()
+        }
     }
 
     private fun scheduleReconnect() {
@@ -168,6 +225,8 @@ class WatchBleService : Service(), Protocol.Sink {
     }
 
     private fun closeGatt() {
+        stopScan()
+        h.removeCallbacks(directFallback)
         h.removeCallbacks(connectTimeout)
         h.removeCallbacks(watchdog)
         gatt?.let { try { it.disconnect() } catch (_: Throwable) {}; try { it.close() } catch (_: Throwable) {} }
@@ -199,7 +258,8 @@ class WatchBleService : Service(), Protocol.Sink {
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = h.post {
             log("mtu=$mtu")
-            if (nativeReady) Protocol.getInstance().setMtu(mtu - 3, mtu - 3)
+            // NB: Protocol.setMtu() blocks forever inside the native lib (seen on the realme
+            // Watch S2), freezing this thread: don't call it, the stack uses 20-byte frames.
             g.discoverServices()
         }.let {}
 
@@ -208,10 +268,22 @@ class WatchBleService : Service(), Protocol.Sink {
             if (status != BluetoothGatt.GATT_SUCCESS || svc == null) {
                 log("service 0AF0 missing (status $status)"); scheduleReconnect(); return@post
             }
-            pendingCccd.clear()
-            pendingCccd.add(NOTIFY_CMD); pendingCccd.add(NOTIFY_HEALTH)
-            enableNextNotify(g)
+            // Like Realme Link: read 0AF7 first. A 1-byte value 0xE1 means the watch talks
+            // AES-encrypted frames (the 0x50 0x17.. packets), so the native lib must enable AES.
+            val ch = svc.getCharacteristic(NOTIFY_CMD)
+            if (ch == null || !g.readCharacteristic(ch)) startNotifications(g)
         }.let {}
+
+        @Deprecated("pre-33 callback")
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            val v = c.value?.copyOf()
+            h.post { onEncryptRead(g, v) }
+        }
+
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            val v = value.copyOf()
+            h.post { onEncryptRead(g, v) }
+        }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = h.post {
             enableNextNotify(g)
@@ -235,6 +307,23 @@ class WatchBleService : Service(), Protocol.Sink {
         }.let {}
     }
 
+    private fun onEncryptRead(g: BluetoothGatt, v: ByteArray?) {
+        if (g != gatt || state != State.DISCOVERING) return
+        if (v != null && v.size == 1 && nativeReady) {
+            val watchAes = (v[0].toInt() and 0xFF) == 0xE1
+            log("0AF7 = %02x, AES %s".format(v[0], if (watchAes) "attivo" else "spento"))
+            if (Protocol.getInstance().getAesEnableStatus() != watchAes)
+                Protocol.getInstance().setAesEnableStatus(watchAes)
+        }
+        startNotifications(g)
+    }
+
+    private fun startNotifications(g: BluetoothGatt) {
+        pendingCccd.clear()
+        pendingCccd.add(NOTIFY_CMD); pendingCccd.add(NOTIFY_HEALTH)
+        enableNextNotify(g)
+    }
+
     private fun enableNextNotify(g: BluetoothGatt) {
         val uuid: UUID? = pendingCccd.pollFirst()
         if (uuid == null) { onLinkReady(); return }
@@ -254,6 +343,7 @@ class WatchBleService : Service(), Protocol.Sink {
         attempt = 0
         lastRx = SystemClock.elapsedRealtime()
         setState(State.READY, "Connesso")
+        sendBindAuth()   // first thing, as Realme Link does: the watch drops unauthenticated links after 30 s
         syncTime()
         getBasicInfo()
         getBattery()
@@ -279,6 +369,7 @@ class WatchBleService : Service(), Protocol.Sink {
 
     private fun onRx(v: ByteArray) {
         lastRx = SystemClock.elapsedRealtime()
+        Log.d(TAG, "RX ${v.joinToString("") { "%02x".format(it) }}")
         if (!nativeReady) return
         // The IDO stack expects at least 20-byte frames (zero padded), like the original app.
         val frame = if (v.size >= 20) v else v.copyOf(20)
@@ -287,6 +378,7 @@ class WatchBleService : Service(), Protocol.Sink {
 
     /** Called by the native stack (on our thread) with a framed packet to send. */
     override fun writeToBle(data: ByteArray): Int {
+        Log.d(TAG, "TX ${data.joinToString("") { "%02x".format(it) }}")
         txQueue.add(data.copyOf())
         if (Looper.myLooper() == h.looper) pump() else h.post { pump() }
         return 0
@@ -325,6 +417,10 @@ class WatchBleService : Service(), Protocol.Sink {
     }
 
     override fun onSysEvt(evt: Int, type: Int, a: Int, b: Int) {
+        log("sysEvt evt=$evt type=$type a=$a b=$b")
+        // The native lib asks the app to (re)send the bind auth code after every connect;
+        // without it the watch drops the link after 30 s (as Realme Link's SoBaseRequest 202).
+        if (evt == 9728 && type == 202) h.post { sendBindAuth() }
         Bridge.emit(mapOf("event" to "sys", "evt" to evt, "type" to type, "a" to a, "b" to b))
     }
 
@@ -363,6 +459,20 @@ class WatchBleService : Service(), Protocol.Sink {
     fun stopCall() = run { ProtocolSetCmd.getInstance().ProtocolStopCallEvt() }
 
     fun startHealthSync() = run { Protocol.getInstance().StartSyncHealthData() }
+
+    /**
+     * Encrypted bind auth (command 04 05), as Realme Link sends right after connecting.
+     * Without it the watch drops the link after 30 s. The 12-byte code was created at pairing
+     * and taken from Realme Link's own traffic (HCI log). Frames are XOR 0x57 when AES is on.
+     */
+    private fun sendBindAuth() {
+        val code = Prefs.authCode(this)
+        if (code.isEmpty()) { log("auth code mancante (watch.authCode in android/local.properties)"); return }
+        val plain = byteArrayOf(0x04, 0x05, code.size.toByte(), 0x00) + ByteArray(code.size) { code[it].toByte() }
+        val aes = nativeReady && Protocol.getInstance().getAesEnableStatus()
+        log("bind auth -> ${plain.joinToString("") { "%02x".format(it) }}")
+        writeToBle(if (aes) ByteArray(plain.size) { (plain[it].toInt() xor 0x57).toByte() } else plain)
+    }
 
     fun currentState() = state.name
 

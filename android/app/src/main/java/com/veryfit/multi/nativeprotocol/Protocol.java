@@ -34,6 +34,8 @@ public class Protocol {
 
     // ---- native entry points (subset used by this app) ----
     public native int callBackEnable();
+    public native boolean getAesEnableStatus();
+    public native int setAesEnableStatus(boolean on);
     public native int SetMode(int mode);
     public native int setMtu(int a, int b);
     public native int ReceiveDatafromBle(byte[] data);
